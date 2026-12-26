@@ -120,4 +120,84 @@ df_prices = pd.DataFrame(rows).sort_values("Best Ask")
 st.dataframe(df_prices, use_container_width=True, hide_index=True)
 
 # ====================== 2. CROSS-EXCHANGE ARBITRAGE ======================
-st.markdown("### 2. Cross-
+st.markdown("### 2. Cross-Exchange Arbitrage Opportunities")
+
+cross_opps = []
+available = {ex: data[symbol] for ex, data in prices.items() if symbol in data}
+
+for buy_ex, buy_data in available.items():
+    for sell_ex, sell_data in available.items():
+        if buy_ex == sell_ex:
+            continue
+        buy_price = buy_data["ask"]
+        sell_price = sell_data["bid"]
+        gross = (sell_price - buy_price) / buy_price
+        net = gross - (2 * fee)
+        if net * 100 >= min_profit:
+            cross_opps.append({
+                "Buy On": buy_ex.upper(),
+                "Sell On": sell_ex.upper(),
+                "Buy Price": buy_price,
+                "Sell Price": sell_price,
+                "Net Profit %": round(net * 100, 3)
+            })
+
+if cross_opps:
+    df_cross = pd.DataFrame(cross_opps).sort_values("Net Profit %", ascending=False)
+    st.dataframe(df_cross, use_container_width=True, hide_index=True)
+else:
+    st.info("No profitable cross-exchange opportunity found above your minimum threshold.")
+
+# ====================== 3. TRIANGULAR OPPORTUNITIES ======================
+st.markdown("### 3. Triangular Opportunities (involving this coin)")
+
+tri_opps = []
+
+for ex in selected_exchanges:
+    if ex not in prices:
+        continue
+    data = prices[ex]
+
+    # Path 1: USDT → COIN → BTC → USDT
+    try:
+        if (f"{coin}/USDT" in data and f"{coin}/BTC" in data and "BTC/USDT" in data):
+            # Buy COIN with USDT
+            coin_amount = 1 / data[f"{coin}/USDT"]["ask"]
+            # Sell COIN for BTC
+            btc_amount = coin_amount * data[f"{coin}/BTC"]["bid"]
+            # Sell BTC for USDT
+            final_usdt = btc_amount * data["BTC/USDT"]["bid"]
+            profit = (final_usdt - 1) * 100 - (3 * fee * 100)
+            if profit >= min_profit:
+                tri_opps.append({
+                    "Exchange": ex.upper(),
+                    "Path": f"USDT → {coin} → BTC → USDT",
+                    "Net Profit %": round(profit, 3)
+                })
+    except:
+        pass
+
+    # Path 2: USDT → BTC → COIN → USDT
+    try:
+        if (f"{coin}/USDT" in data and f"{coin}/BTC" in data and "BTC/USDT" in data):
+            btc_amount = 1 / data["BTC/USDT"]["ask"]
+            coin_amount = btc_amount / data[f"{coin}/BTC"]["ask"]
+            final_usdt = coin_amount * data[f"{coin}/USDT"]["bid"]
+            profit = (final_usdt - 1) * 100 - (3 * fee * 100)
+            if profit >= min_profit:
+                tri_opps.append({
+                    "Exchange": ex.upper(),
+                    "Path": f"USDT → BTC → {coin} → USDT",
+                    "Net Profit %": round(profit, 3)
+                })
+    except:
+        pass
+
+if tri_opps:
+    df_tri = pd.DataFrame(tri_opps).sort_values("Net Profit %", ascending=False)
+    st.dataframe(df_tri, use_container_width=True, hide_index=True)
+else:
+    st.info("No significant triangular opportunity found for this coin right now.")
+
+st.markdown("---")
+st.caption("Observation only. Always double-check live prices, fees, and withdrawal availability before trading manually.")
