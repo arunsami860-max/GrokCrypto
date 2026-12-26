@@ -12,23 +12,19 @@ st.set_page_config(
 )
 
 st.title("📈 Crypto Arbitrage Scanner")
-st.caption("Observation only • Cross-exchange + Triangular • Manual trading")
+st.caption("Observation only • Cross-exchange + Single Coin Lookup • Manual trading")
 
 # ====================== CONFIG ======================
 MAJOR_EXCHANGES = [
     "binance", "bybit", "okx", "gate", "kucoin", "mexc",
     "bitget", "htx", "bingx", "coinex"
 ]
-
 INDIAN_EXCHANGES = ["wazirx", "coindcx", "bitbns"]
-
 ALL_EXCHANGES = MAJOR_EXCHANGES + INDIAN_EXCHANGES
 
-# Popular liquid pairs (you can expand)
 DEFAULT_PAIRS = [
     "BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "BNB/USDT",
     "DOGE/USDT", "ADA/USDT", "AVAX/USDT", "DOT/USDT", "LINK/USDT",
-    "MATIC/USDT", "LTC/USDT", "BCH/USDT", "ATOM/USDT", "UNI/USDT",
     "NEAR/USDT", "APT/USDT", "ARB/USDT", "OP/USDT", "SUI/USDT"
 ]
 
@@ -42,27 +38,9 @@ with st.sidebar:
         default=["binance", "bybit", "okx", "gate", "kucoin", "mexc", "wazirx", "coindcx"]
     )
 
-    pair_mode = st.radio("Pairs mode", ["Top Liquid (recommended)", "Custom list"])
-
-    if pair_mode == "Top Liquid (recommended)":
-        selected_pairs = st.multiselect(
-            "Select pairs",
-            options=DEFAULT_PAIRS,
-            default=DEFAULT_PAIRS[:8]
-        )
-    else:
-        custom = st.text_area(
-            "Enter pairs (one per line)",
-            value="\n".join(DEFAULT_PAIRS[:6])
-        )
-        selected_pairs = [p.strip().upper() for p in custom.split("\n") if p.strip()]
-
-    min_profit = st.slider("Minimum Net Profit %", 0.1, 3.0, 0.45, 0.05)
+    min_profit = st.slider("Minimum Net Profit %", 0.1, 3.0, 0.40, 0.05)
     fee_rate = st.number_input("Assumed taker fee per side (%)", 0.01, 0.20, 0.10, 0.01) / 100
-
-    max_workers = st.slider("Parallel requests", 4, 20, 10)
-
-    refresh = st.button("🔄 Refresh Data", type="primary")
+    max_workers = st.slider("Parallel requests", 4, 16, 8)
 
 # ====================== HELPERS ======================
 @st.cache_resource
@@ -82,15 +60,12 @@ def fetch_order_book(exchange_id: str, symbol: str) -> Tuple[str, str, dict]:
     if exchange is None:
         return exchange_id, symbol, {}
     try:
-        if not exchange.has.get("fetchOrderBook"):
-            return exchange_id, symbol, {}
         ob = exchange.fetch_order_book(symbol, limit=5)
         return exchange_id, symbol, ob
     except Exception:
         return exchange_id, symbol, {}
 
 def get_best_prices(orderbooks: Dict) -> Dict:
-    """Returns {exchange: {symbol: {bid, ask}}}"""
     result = {}
     for (ex, symbol), ob in orderbooks.items():
         if not ob or not ob.get("bids") or not ob.get("asks"):
@@ -101,86 +76,123 @@ def get_best_prices(orderbooks: Dict) -> Dict:
             result.setdefault(ex, {})[symbol] = {"bid": bid, "ask": ask}
     return result
 
-def find_cross_exchange(prices: Dict, min_profit: float, fee: float) -> List[dict]:
+def find_cross_for_symbol(prices: Dict, symbol: str, min_profit: float, fee: float) -> List[dict]:
     opportunities = []
-    symbols = set()
-    for ex_data in prices.values():
-        symbols.update(ex_data.keys())
+    available = {ex: data[symbol] for ex, data in prices.items() if symbol in data}
+    
+    if len(available) < 2:
+        return []
 
-    for symbol in symbols:
-        available = {ex: data[symbol] for ex, data in prices.items() if symbol in data}
-        if len(available) < 2:
-            continue
-
-        for buy_ex, buy_data in available.items():
-            for sell_ex, sell_data in available.items():
-                if buy_ex == sell_ex:
-                    continue
-                buy_price = buy_data["ask"]
-                sell_price = sell_data["bid"]
-                if buy_price <= 0:
-                    continue
-                gross = (sell_price - buy_price) / buy_price
-                net = gross - (2 * fee)
-                if net * 100 >= min_profit:
-                    opportunities.append({
-                        "Type": "Cross-Exchange",
-                        "Pair": symbol,
-                        "Buy on": buy_ex,
-                        "Sell on": sell_ex,
-                        "Buy Price": buy_price,
-                        "Sell Price": sell_price,
-                        "Net Profit %": round(net * 100, 3)
-                    })
+    for buy_ex, buy_data in available.items():
+        for sell_ex, sell_data in available.items():
+            if buy_ex == sell_ex:
+                continue
+            buy_price = buy_data["ask"]
+            sell_price = sell_data["bid"]
+            if buy_price <= 0:
+                continue
+            gross = (sell_price - buy_price) / buy_price
+            net = gross - (2 * fee)
+            if net * 100 >= min_profit:
+                opportunities.append({
+                    "Buy on": buy_ex.upper(),
+                    "Sell on": sell_ex.upper(),
+                    "Buy Price": buy_price,
+                    "Sell Price": sell_price,
+                    "Net Profit %": round(net * 100, 3)
+                })
     return sorted(opportunities, key=lambda x: x["Net Profit %"], reverse=True)
 
-def find_triangular(prices: Dict, exchange: str, min_profit: float, fee: float) -> List[dict]:
-    """Simple triangular on one exchange using USDT as base"""
-    if exchange not in prices:
-        return []
-    data = prices[exchange]
-    opportunities = []
+# ====================== SINGLE COIN LOOKUP ======================
+st.subheader("🔍 Single Coin Lookup")
 
-    # Common triangular paths with USDT
-    bases = ["BTC", "ETH", "SOL", "BNB", "XRP"]
-    for base in bases:
-        pair1 = f"{base}/USDT"
-        if pair1 not in data:
-            continue
-        for quote in bases:
-            if quote == base:
-                continue
-            pair2 = f"{quote}/{base}"
-            pair3 = f"{quote}/USDT"
-            # We need pair2 or inverted
-            # Simplified version focusing on most common direction
-            if pair3 not in data:
-                continue
+col1, col2 = st.columns([3, 1])
+with col1:
+    coin_input = st.text_input(
+        "Enter any coin (example: PEPE, WIF, BONK, RENDER, JUP, SHIB...)",
+        placeholder="Type coin symbol and press Enter"
+    ).strip().upper()
 
-            # Path: USDT → base → quote → USDT  (simplified check)
-            # For a more complete version we would check all 6 directions
-            try:
-                # This is a lightweight version
-                usdt_to_base = 1 / data[pair1]["ask"]          # buy base with USDT
-                # We skip full accurate triangular for performance on free tier
-                # You can expand later
-            except:
-                continue
+with col2:
+    quote = st.selectbox("Quote", ["USDT", "USDC", "BTC"], index=0)
 
-    return opportunities  # placeholder - full version below in note
+lookup_button = st.button("Check Spread", type="primary")
 
-# ====================== MAIN LOGIC ======================
-if not selected_exchanges or not selected_pairs:
-    st.warning("Please select at least one exchange and one pair.")
-    st.stop()
+if coin_input and (lookup_button or coin_input):
+    possible_symbols = [f"{coin_input}/{quote}"]
+    
+    # Also try without forcing quote if user already typed full pair
+    if "/" in coin_input:
+        possible_symbols = [coin_input]
 
-if "orderbooks" not in st.session_state or refresh:
-    with st.spinner("Fetching order books..."):
+    with st.spinner(f"Fetching {coin_input} across exchanges..."):
         tasks = []
         for ex in selected_exchanges:
-            for pair in selected_pairs:
-                tasks.append((ex, pair))
+            for sym in possible_symbols:
+                tasks.append((ex, sym))
 
+        orderbooks = {}
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(fetch_order_book, ex, sym): (ex, sym) for ex, sym in tasks}
+            for future in as_completed(futures):
+                ex, symbol, ob = future.result()
+                if ob:
+                    orderbooks[(ex, symbol)] = ob
+
+        prices = get_best_prices(orderbooks)
+
+    if not prices:
+        st.warning(f"No order book found for **{coin_input}** on the selected exchanges.")
+    else:
+        # Show best prices table
+        st.write(f"### Best prices for **{coin_input}**")
+        rows = []
+        for ex, symbols in prices.items():
+            for sym, data in symbols.items():
+                rows.append({
+                    "Exchange": ex.upper(),
+                    "Pair": sym,
+                    "Best Bid": data["bid"],
+                    "Best Ask": data["ask"],
+                    "Spread %": round((data["ask"] - data["bid"]) / data["bid"] * 100, 3)
+                })
+        df_prices = pd.DataFrame(rows)
+        st.dataframe(df_prices, use_container_width=True, hide_index=True)
+
+        # Cross-exchange opportunities for this coin
+        symbol = possible_symbols[0]
+        opps = find_cross_for_symbol(prices, symbol, min_profit, fee_rate)
+
+        st.write("### Cross-Exchange Opportunities")
+        if opps:
+            df_opps = pd.DataFrame(opps)
+            st.dataframe(
+                df_opps,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Net Profit %": st.column_config.NumberColumn(format="%.3f%%"),
+                    "Buy Price": st.column_config.NumberColumn(format="%.8f"),
+                    "Sell Price": st.column_config.NumberColumn(format="%.8f"),
+                }
+            )
+        else:
+            st.info("No profitable cross-exchange opportunity found above your minimum threshold.")
+
+st.markdown("---")
+
+# ====================== MULTI PAIR SECTION (Optional) ======================
+st.subheader("📊 Multi-Pair Scanner (Optional)")
+
+selected_pairs = st.multiselect(
+    "Select pairs for bulk scanning",
+    options=DEFAULT_PAIRS,
+    default=[]
+)
+
+if selected_pairs and st.button("Scan Selected Pairs"):
+    with st.spinner("Scanning selected pairs..."):
+        tasks = [(ex, pair) for ex in selected_exchanges for pair in selected_pairs]
         orderbooks = {}
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {executor.submit(fetch_order_book, ex, pair): (ex, pair) for ex, pair in tasks}
@@ -189,49 +201,20 @@ if "orderbooks" not in st.session_state or refresh:
                 if ob:
                     orderbooks[(ex, symbol)] = ob
 
-        st.session_state.orderbooks = orderbooks
-        st.session_state.last_update = time.strftime("%Y-%m-%d %H:%M:%S")
+        prices = get_best_prices(orderbooks)
+        all_opps = []
+        for pair in selected_pairs:
+            opps = find_cross_for_symbol(prices, pair, min_profit, fee_rate)
+            for o in opps:
+                o["Pair"] = pair
+                all_opps.append(o)
 
-orderbooks = st.session_state.get("orderbooks", {})
-prices = get_best_prices(orderbooks)
-
-st.success(f"Last update: {st.session_state.get('last_update', 'Never')} | Loaded {len(orderbooks)} order books")
-
-# ====================== CROSS EXCHANGE ======================
-st.subheader("Cross-Exchange Opportunities")
-
-cross_opps = find_cross_exchange(prices, min_profit, fee_rate)
-
-if cross_opps:
-    df_cross = pd.DataFrame(cross_opps)
-    st.dataframe(
-        df_cross,
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "Net Profit %": st.column_config.NumberColumn(format="%.3f%%"),
-            "Buy Price": st.column_config.NumberColumn(format="%.6f"),
-            "Sell Price": st.column_config.NumberColumn(format="%.6f"),
-        }
-    )
-else:
-    st.info("No cross-exchange opportunities above the minimum profit threshold right now.")
-
-# ====================== TRIANGULAR (Simplified) ======================
-st.subheader("Triangular Arbitrage (Same Exchange)")
-
-st.info("Triangular scanning is enabled in a lightweight mode for free-tier performance. Full multi-leg triangular can be expanded later.")
-
-# Simple display of available prices per exchange for manual triangular checking
-with st.expander("View best prices by exchange (for manual triangular)"):
-    for ex in selected_exchanges:
-        if ex in prices:
-            st.write(f"**{ex.upper()}**")
-            df = pd.DataFrame([
-                {"Pair": pair, "Bid": data["bid"], "Ask": data["ask"]}
-                for pair, data in prices[ex].items()
-            ])
-            st.dataframe(df, hide_index=True, use_container_width=True)
+        if all_opps:
+            df = pd.DataFrame(all_opps)
+            df = df.sort_values("Net Profit %", ascending=False)
+            st.dataframe(df, use_container_width=True, hide_index=True)
+        else:
+            st.info("No opportunities found in the selected pairs.")
 
 st.markdown("---")
-st.caption("This tool is for observation only. Always verify prices, fees, withdrawal availability and transfer times before trading manually. Not financial advice.")
+st.caption("Observation only. Always verify fees, withdrawal status and transfer times before trading manually.")
